@@ -181,52 +181,114 @@ def infer_sky_occlusion_mask(
 ) -> np.ndarray:
     """Compute crisp sky visibility alpha (1.0 = open sky, 0.0 = foreground occluder).
 
-    Combines bundled assets/sky_seg_model.npz (8-feature MLP) with V29 bright-sky /
-    dark-foreground luminance & chromatic difference separation so dark window frames,
-    trees, bridges, and buildings cleanly occlude the city title in the sky.
+    Uses top-border & upper-sky flood connectivity bridged across thin wires/branches
+    combined with crisp full-res photometric sky/foreground separation (handling both
+    bright/overcast/warm skies and deep twilight blue skies without wavy blobs), with
+    bundled assets/sky_seg_model.npz acting strictly as a soft tie-breaker on ambiguous
+    mid-tones.
     """
     h, w, _ = frame_rgb.shape
     rgb = frame_rgb.astype(np.float32) / 255.0
     luma = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
-    # Perceptual sky brightness includes blue channel energy so rich blue/twilight skies work as cleanly as white/peach skies
-    sky_bright = np.maximum(luma, rgb.max(axis=-1) * 0.78)
+    # Include max-channel energy so deep cobalt / twilight blue skies read as bright open sky
+    sky_bright = np.maximum(luma, rgb.max(axis=-1) * 0.82)
 
-    # Sample sky color prototype from brightest 30% of pixels in upper 42% of frame
-    # (robust even when dark window transoms or tree branches cross y=0)
-    upper_h = max(8, int(h * 0.42))
+    gx = np.abs(np.diff(luma, axis=1, prepend=luma[:, :1]))
+    gy = np.abs(np.diff(luma, axis=0, prepend=luma[:1, :]))
+    local_grad = np.clip(np.hypot(gx, gy) * 6.0, 0.0, 1.0)
+    lm = box_mean_f32(luma, 2)
+    local_std = np.clip(np.sqrt(np.maximum(0.0, box_mean_f32(luma * luma, 2) - lm * lm)) * 5.5, 0.0, 1.0)
+
+    # Sample sky color prototype from smooth, bright pixels in the upper 44% of frame
+    upper_h = max(8, int(h * 0.44))
     upper_rgb = rgb[:upper_h, :, :].reshape(-1, 3)
     upper_bright = sky_bright[:upper_h, :].reshape(-1)
-    bright_thresh = float(np.percentile(upper_bright, 70))
-    sky_samples = upper_rgb[upper_bright >= max(0.28, bright_thresh)]
+    upper_grad = local_grad[:upper_h, :].reshape(-1)
+    bright_thresh = float(np.percentile(upper_bright, 65))
+    smooth_sky_sel = (upper_bright >= max(0.24, bright_thresh)) & (upper_grad < 0.12)
+    sky_samples = upper_rgb[smooth_sky_sel]
+    if len(sky_samples) < 48:
+        sky_samples = upper_rgb[upper_bright >= max(0.24, bright_thresh)]
     if len(sky_samples) < 32:
         sky_samples = upper_rgb
-    sky_med = np.median(sky_samples, axis=0)
-    sky_bright_ref = float(max(0.299 * sky_med[0] + 0.587 * sky_med[1] + 0.114 * sky_med[2], float(sky_med.max()) * 0.78))
+    sky_med = np.median(sky_samples, axis=0).astype(np.float32)
+    sky_bright_ref = float(
+        max(
+            0.299 * sky_med[0] + 0.587 * sky_med[1] + 0.114 * sky_med[2],
+            float(sky_med.max()) * 0.82,
+        )
+    )
+    sample_dists = np.linalg.norm(sky_samples - sky_med[None, :], axis=-1)
+    sky_spread = float(np.clip(np.percentile(sample_dists, 90), 0.06, 0.22))
 
-    # Half-resolution multi-seed flood connectivity from sky-colored seeds in upper 42%
+    # Full-res photometric sky similarity (supports smooth vertical twilight/overcast sky gradients)
+    rgb_dist = np.linalg.norm(rgb - sky_med[None, None, :], axis=-1)
+    rg_diff = np.abs((rgb[..., 0] - rgb[..., 1]) - float(sky_med[0] - sky_med[1]))
+    br_diff = np.abs((rgb[..., 2] - rgb[..., 0]) - float(sky_med[2] - sky_med[0]))
+    chroma_diff = np.maximum(rg_diff, br_diff)
+
+    is_blue_sky = float(sky_med[2] - sky_med[0]) > 0.12
+    if is_blue_sky:
+        # Deep-to-light blue sky gradient: allow generous brightness/saturation shift while staying cool-blue
+        blue_hue_ok = np.clip(((rgb[..., 2] - rgb[..., 0]) - 0.05) / 0.12, 0.0, 1.0)
+        color_ok = np.maximum(
+            np.clip(1.0 - (rgb_dist - max(0.26, sky_spread * 2.2)) / 0.22, 0.0, 1.0),
+            blue_hue_ok * np.clip(1.0 - (rgb_dist - 0.42) / 0.22, 0.0, 1.0),
+        )
+        chroma_ok = np.maximum(
+            np.clip(1.0 - (chroma_diff - 0.18) / 0.18, 0.0, 1.0),
+            blue_hue_ok,
+        )
+    else:
+        color_ok = np.clip(1.0 - (rgb_dist - max(0.20, sky_spread * 2.0)) / 0.20, 0.0, 1.0)
+        chroma_ok = np.clip(1.0 - (chroma_diff - 0.12) / 0.16, 0.0, 1.0)
+
+    bright_floor = max(0.22, sky_bright_ref - 0.22)
+    bright_ok = np.clip((sky_bright - bright_floor) / 0.12, 0.0, 1.0)
+    dark_cut = np.clip((sky_bright - 0.20) / 0.10, 0.0, 1.0)
+    # High-texture architectural facades / dense foliage are foreground, while smooth sky stays 1.0
+    tex_ok = np.clip(1.0 - (local_std - 0.28) / 0.24, 0.0, 1.0)
+    photo_sky = bright_ok * color_ok * chroma_ok * dark_cut * (0.35 + 0.65 * tex_ok)
+
+    # Half-resolution bridged flood-fill from top border & upper smooth sky seeds.
+    # Morphological closing (5px at half-res) bridges thin power wires, cables, and twigs
+    # so connectivity never seals off uniform sky below a wire, while thick solid buildings/hills block it.
     sw, sh = w // 2, h // 2
-    rgb_s = np.asarray(Image.fromarray(frame_rgb, mode="RGB").resize((sw, sh), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
-    luma_s = 0.299 * rgb_s[..., 0] + 0.587 * rgb_s[..., 1] + 0.114 * rgb_s[..., 2]
-    bright_s = np.maximum(luma_s, rgb_s.max(axis=-1) * 0.78)
-    dist_s = np.linalg.norm(rgb_s - sky_med[None, None, :], axis=-1)
+    rgb_s = np.asarray(
+        Image.fromarray(frame_rgb, mode="RGB").resize((sw, sh), Image.Resampling.BILINEAR),
+        dtype=np.float32,
+    ) / 255.0
+    photo_s_im = Image.fromarray(np.clip(photo_sky * 255.0, 0, 255).astype(np.uint8), mode="L").resize(
+        (sw, sh), Image.Resampling.BILINEAR
+    )
+    bridged_im = photo_s_im.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5))
+    bridged_s = np.asarray(bridged_im, dtype=np.float32) / 255.0
+    photo_s = np.asarray(photo_s_im, dtype=np.float32) / 255.0
 
     conn_s = np.zeros((sh, sw), dtype=np.float32)
     q: deque[tuple[int, int]] = deque()
-    seed_h = max(4, int(sh * 0.40))
-    # Seed sky-colored pixels in upper sky band (handles dark horizontal window bars AND deep cobalt blue skies)
-    seed_mask = (dist_s[:seed_h, :] < 0.18) & (bright_s[:seed_h, :] > max(0.26, sky_bright_ref - 0.18))
-    ys_s, xs_s = np.where(seed_mask)
-    for sy_i, sx_i in zip(ys_s[::3], xs_s[::3]):
+    # 1) Seed along top border wherever sky is present
+    for sx_i in range(0, sw, 2):
+        for sy_i in range(min(4, sh)):
+            if bridged_s[sy_i, sx_i] > 0.48 and conn_s[sy_i, sx_i] == 0.0:
+                conn_s[sy_i, sx_i] = 1.0
+                q.append((sy_i, sx_i))
+    # 2) Also seed smooth bright sky pockets in upper 30% (handles top window transoms cutting y=0)
+    seed_h = max(4, int(sh * 0.30))
+    seed_ys, seed_xs = np.where(photo_s[:seed_h, :] > 0.78)
+    for sy_i, sx_i in zip(seed_ys[::4], seed_xs[::4]):
         if conn_s[sy_i, sx_i] == 0.0:
             conn_s[sy_i, sx_i] = 1.0
             q.append((int(sy_i), int(sx_i)))
+
     while q:
         cy, cx = q.popleft()
         cc = rgb_s[cy, cx]
         for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
             if 0 <= ny < sh and 0 <= nx < sw and conn_s[ny, nx] == 0.0:
-                if dist_s[ny, nx] < 0.36 and bright_s[ny, nx] > max(0.22, sky_bright_ref - 0.30):
-                    if float(np.linalg.norm(rgb_s[ny, nx] - cc)) < 0.12:
+                if bridged_s[ny, nx] > 0.42:
+                    # Allow step across bridged thin wires where bridged_s is high
+                    if photo_s[ny, nx] < 0.42 or float(np.linalg.norm(rgb_s[ny, nx] - cc)) < 0.16:
                         conn_s[ny, nx] = 1.0
                         q.append((ny, nx))
 
@@ -235,75 +297,153 @@ def infer_sky_occlusion_mask(
         dtype=np.float32,
     ) / 255.0
 
-    # 8-feature vector matching bundled assets/sky_seg_model.npz
-    y_norm = np.broadcast_to(np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None], (h, w))
-    top_color_dist = np.clip(np.linalg.norm(rgb - sky_med[None, None, :], axis=-1) * 1.45, 0.0, 1.0)
-    blue_minus_red = np.clip((rgb[..., 2] - rgb[..., 0] + 1.0) * 0.5, 0.0, 1.0)
-    gx = np.abs(np.diff(luma, axis=1, prepend=luma[:, :1]))
-    gy = np.abs(np.diff(luma, axis=0, prepend=luma[:1, :]))
-    local_grad = np.clip(np.hypot(gx, gy) * 6.0, 0.0, 1.0)
-    lm = box_mean_f32(luma, 2)
-    local_std = np.clip(np.sqrt(np.maximum(0.0, box_mean_f32(luma * luma, 2) - lm * lm)) * 5.5, 0.0, 1.0)
-    dark_sil = np.clip((0.30 - sky_bright) / 0.22, 0.0, 1.0)
+    base_sky = photo_sky * conn_full
 
+    # Optional bundled sky_seg_model.npz used ONLY as a gentle soft tie-breaker on ambiguous mid-tones
     if sky_model is not None:
-        feats = np.stack([
-            y_norm, top_color_dist, luma, blue_minus_red,
-            local_grad, local_std, conn_full, dark_sil,
-        ], axis=-1)
+        y_norm = np.broadcast_to(np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None], (h, w))
+        top_color_dist = np.clip(rgb_dist * 1.45, 0.0, 1.0)
+        blue_minus_red = np.clip((rgb[..., 2] - rgb[..., 0] + 1.0) * 0.5, 0.0, 1.0)
+        dark_sil = np.clip((0.30 - sky_bright) / 0.22, 0.0, 1.0)
+        feats = np.stack(
+            [y_norm, top_color_dist, luma, blue_minus_red, local_grad, local_std, conn_full, dark_sil],
+            axis=-1,
+        )
         x_in = (feats.reshape(-1, 8) - sky_model["mu"]) / sky_model["sd"]
         hid = np.maximum(0.0, x_in @ sky_model["W1"] + sky_model["b1"])
         logit = (hid @ sky_model["W2"] + sky_model["b2"]).reshape(h, w)
         mlp_prob = 1.0 / (1.0 + np.exp(-np.clip(logit, -20.0, 20.0)))
+
+        # Only blend MLP gently on genuinely ambiguous pixels (0.20 < base_sky < 0.80)
+        # Never corrupt clean uniform sky (base_sky >= 0.80) or dark foreground silhouettes (dark_cut < 0.3)
+        ambig = np.clip(1.0 - np.abs(base_sky - 0.50) / 0.32, 0.0, 1.0) * dark_cut * conn_full
+        fused = base_sky * (1.0 - 0.22 * ambig) + mlp_prob * (0.22 * ambig)
     else:
-        mlp_prob = np.clip(conn_full * (1.0 - dark_sil), 0.0, 1.0)
+        fused = base_sky
 
-    # V29 pixel-wise bright-sky / dark-foreground luminance + chromatic separation:
-    # Foreground structures (dark foliage, bridges, black window mullions, brick towers, steel pylons)
-    # have notably lower brightness OR strong color divergence from the sky prototype.
-    bright_gap = np.clip((sky_bright - (sky_bright_ref - 0.22)) / 0.14, 0.0, 1.0)
-    color_sim = np.clip(1.0 - (top_color_dist - 0.18) / 0.22, 0.0, 1.0)
-    rg_diff = np.abs((rgb[..., 0] - rgb[..., 1]) - float(sky_med[0] - sky_med[1]))
-    br_diff = np.abs((rgb[..., 2] - rgb[..., 0]) - float(sky_med[2] - sky_med[0]))
-    chroma_ok = np.clip(1.0 - (np.maximum(rg_diff, br_diff) - 0.10) / 0.16, 0.0, 1.0)
-
-    photo_sky = bright_gap * color_sim * chroma_ok
-    fused = np.minimum(1.0, 0.45 * mlp_prob + 0.55 * photo_sky) * (0.25 + 0.75 * conn_full)
-    # Strictly zero out dark silhouettes (window mullions, steel pylons, wires, dark trees, bridge girders)
-    fused *= np.clip((sky_bright - 0.20) / 0.12, 0.0, 1.0)
-    sky_alpha = np.clip((fused - 0.34) / 0.24, 0.0, 1.0)
+    # Strictly preserve razor-sharp dark foreground silhouettes (pylons, wires, mullions, branches)
+    fused *= dark_cut
+    sky_alpha = np.clip((fused - 0.36) / 0.22, 0.0, 1.0)
 
     if occlusion_strength < 0.999:
         sky_alpha = 1.0 - occlusion_strength * (1.0 - sky_alpha)
     return sky_alpha.astype(np.float32)
 
 
-def locate_optimal_title_y(sky_mask: np.ndarray, manual_y: Any) -> float:
-    """Choose the natural horizon-sky band where both the city title and subtitle sit cleanly in sky."""
+def locate_optimal_title_y(sky_masks: list[np.ndarray], manual_y: Any) -> float:
+    """Scan y in [0.16*H, 0.44*H] and pick the clearest open sky band right above the skyline."""
     if manual_y is not None:
-        return float(np.clip(float(manual_y), 0.22, 0.68))
-    h, w = sky_mask.shape
-    row_sky = sky_mask.mean(axis=1)
-    # Score candidate rows in [0.32..0.52] ensuring the subtitle band (~64px above title center)
-    # also sits in open sky (avoiding top horizontal window bars or upper frame borders).
-    best_y = 0.37
-    best_score = -1.0
-    for r in range(int(h * 0.32), int(h * 0.52), 4):
-        title_band = row_sky[max(0, r - 38):min(h, r + 38)]
-        sub_r = max(24, r - 72)
-        sub_band = row_sky[max(0, sub_r - 18):min(h, sub_r + 18)]
-        sky_frac = float(title_band.mean())
-        sub_sky = float(sub_band.mean())
-        if sky_frac < 0.25:
-            continue
-        ideal_sky = 1.0 - abs(sky_frac - 0.62) * 1.4
-        sub_bonus = sub_sky * 1.15
-        pos_pref = 1.0 - abs((r / float(h)) - 0.38) * 1.1
-        score = ideal_sky + sub_bonus + pos_pref * 0.6
+        return float(np.clip(float(manual_y), 0.16, 0.68))
+
+    n = len(sky_masks)
+    sample_ids = sorted({min(n - 1, 16), min(n - 1, n // 2), min(n - 1, max(0, n - 12))})
+    mean_sky = np.mean([sky_masks[i] for i in sample_ids], axis=0)
+    h, w = mean_sky.shape
+    x0, x1 = int(w * 0.10), int(w * 0.90)
+    sx0, sx1 = int(w * 0.30), int(w * 0.70)
+
+    best_y = 0.26
+    best_score = -1e9
+    for y_idx in range(16, 45):
+        y_norm = y_idx / 100.0
+        r = int(round(y_norm * h))
+        t0, t1 = max(0, r - 48), min(h, r + 48)
+        title_vis = float(mean_sky[t0:t1, x0:x1].mean())
+        occ = 1.0 - title_vis
+
+        sub_r = max(20, r - 70)
+        s0, s1 = max(0, sub_r - 14), min(h, sub_r + 14)
+        sub_vis = float(mean_sky[s0:s1, sx0:sx1].mean())
+
+        # Strongly prioritize high visibility (>=78% open sky).
+        # Among clear bands, gently prefer sitting right above protruding skyline tips (occ in 0.03..0.18).
+        sweet_kiss = 0.24 if (0.03 <= occ <= 0.18 and title_vis >= 0.80) else 0.0
+        heavy_occ_pen = max(0.0, occ - 0.22) * 3.2
+        skyline_prox = (0.14 * y_norm) if title_vis >= 0.80 else (-0.25 * y_norm)
+        score = title_vis * 2.6 + sub_vis * 0.65 + sweet_kiss - heavy_occ_pen + skyline_prox
         if score > best_score:
             best_score = score
-            best_y = r / float(h)
-    return float(np.clip(best_y, 0.32, 0.48))
+            best_y = y_norm
+
+    return float(np.clip(best_y, 0.16, 0.44))
+
+
+def measure_title_occlusion(
+    sky_a: np.ndarray,
+    char_masks: list[np.ndarray],
+    merged_title_mask: np.ndarray,
+) -> tuple[float, list[float]]:
+    """Measure exact occluded fraction across all title glyph pixels and per character."""
+    m_all = merged_title_mask > 0.5
+    if not np.any(m_all):
+        return 0.0, [0.0 for _ in char_masks]
+    total_occ = 1.0 - float(sky_a[m_all].mean())
+    per_char: list[float] = []
+    for cm in char_masks:
+        mc = cm > 0.5
+        if np.any(mc):
+            per_char.append(1.0 - float(sky_a[mc].mean()))
+        else:
+            per_char.append(0.0)
+    return total_occ, per_char
+
+
+def apply_readability_guard(
+    sky_a: np.ndarray,
+    char_masks: list[np.ndarray],
+    merged_title_mask: np.ndarray,
+    max_total_occ: float = 0.20,
+    max_char_occ: float = 0.22,
+) -> np.ndarray:
+    """Enforce strict readability cap: keep >=78-85% of every letter crisp and readable.
+
+    Thin foreground silhouettes (pylon bars, wires, spires, palm fronds) cross cleanly in front.
+    If dense vertical bars or wide buildings occlude >20-22% of the title or any letter,
+    gracefully soften bulky interior occlusion so every letter stays unmistakably legible.
+    """
+    total_occ, per_char = measure_title_occlusion(sky_a, char_masks, merged_title_mask)
+    if total_occ <= max_total_occ and (not per_char or max(per_char) <= max_char_occ):
+        return sky_a
+
+    occ = np.clip(1.0 - sky_a, 0.0, 1.0)
+    # Identify bulky wide occluders vs thin foreground silhouettes/edges via morphological erosion
+    occ_u8 = np.clip(occ * 255.0, 0, 255).astype(np.uint8)
+    bulky_im = Image.fromarray(occ_u8, mode="L").filter(ImageFilter.MinFilter(9)).filter(ImageFilter.GaussianBlur(2.2))
+    bulky = np.asarray(bulky_im, dtype=np.float32) / 255.0
+    thin_edge = np.clip(occ - bulky * 0.86, 0.0, 1.0)
+
+    # First pass: keep thin silhouettes/edges crisp while softening heavy bulky interior blockage
+    guarded_occ = np.minimum(occ, thin_edge * 0.72 + bulky * 0.16)
+    eff_sky = np.clip(1.0 - guarded_occ, 0.0, 1.0)
+
+    # Second pass: per-character hard readability floor guaranteeing >= (1 - max_char_occ) visibility
+    for cm in char_masks:
+        mc = cm > 0.5
+        if not np.any(mc):
+            continue
+        cur_vis = float(eff_sky[mc].mean())
+        target_vis = 1.0 - max_char_occ + 0.02  # ~0.80 visibility floor per letter
+        if cur_vis < target_vis:
+            occ_region = mc & (eff_sky < 0.92)
+            if np.any(occ_region):
+                # Lift occluded pixels inside this character smoothly to reach target visibility
+                scale_keep = max(0.12, (1.0 - target_vis) / max(1e-4, 1.0 - cur_vis))
+                # Blend softly using character mask dilated slightly so there's no harsh seam
+                c_zone = np.asarray(
+                    Image.fromarray(np.clip(cm * 255.0, 0, 255).astype(np.uint8), mode="L").filter(ImageFilter.GaussianBlur(3.0)),
+                    dtype=np.float32,
+                ) / 255.0
+                c_zone = np.clip(c_zone * 1.4, 0.0, 1.0)
+                lifted = 1.0 - (1.0 - eff_sky) * scale_keep
+                eff_sky = eff_sky * (1.0 - c_zone) + lifted * c_zone
+
+    # Final global cap check
+    new_total_occ, _ = measure_title_occlusion(eff_sky, char_masks, merged_title_mask)
+    if new_total_occ > max_total_occ:
+        scale_g = max(0.15, max_total_occ / max(1e-4, new_total_occ))
+        eff_sky = np.clip(1.0 - (1.0 - eff_sky) * scale_g, 0.0, 1.0)
+
+    return eff_sky.astype(np.float32)
 
 
 def build_title_glyph_layers(
@@ -658,15 +798,51 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
                 t_m = (f - prev_f) / float(max(1, next_f - prev_f))
                 sky_masks.append(key_masks[prev_f] * (1.0 - t_m) + key_masks[next_f] * t_m)
 
-    # Locate optimal skyline band for the giant serif city title
-    title_y_norm = locate_optimal_title_y(sky_masks[min(20, NUM_FRAMES - 1)], cfg.get("title_y"))
+    # Locate optimal open-sky band for the giant serif city title (accepts title_y_ratio or title_y)
+    manual_y = cfg.get("title_y_ratio") if cfg.get("title_y_ratio") is not None else cfg.get("title_y")
+    title_y_norm = locate_optimal_title_y(sky_masks, manual_y)
     char_masks, title_bbox = build_title_glyph_layers(city, title_y_norm, font_style, fonts)
-    subtitle_mask = build_subtitle_and_crosshairs_layer(subtitle, title_bbox, fonts)
 
-    # Pre-merge base title mask for fast non-highlight frames & motion-echo trails
+    # Pre-merge base title mask for fast occlusion verification, non-highlight frames & echo trails
     merged_title_mask = np.zeros((CANVAS_H, CANVAS_W), dtype=np.float32)
     for cm in char_masks:
         merged_title_mask = np.maximum(merged_title_mask, cm)
+
+    # Readability Guard Step 1: if actual glyph occluded_fraction > 0.28 and user didn't lock title_y,
+    # scan upward into clearer sky down to 0.16*H and pick the clearest placement!
+    ref_sky = sky_masks[min(20, NUM_FRAMES - 1)]
+    raw_occ_init, _ = measure_title_occlusion(ref_sky, char_masks, merged_title_mask)
+    if manual_y is None and raw_occ_init > 0.28:
+        best_occ = raw_occ_init
+        best_y_up = title_y_norm
+        cand_y = title_y_norm - 0.02
+        while cand_y >= 0.16 - 1e-6:
+            c_try, _ = build_title_glyph_layers(city, cand_y, font_style, fonts)
+            m_try = np.zeros((CANVAS_H, CANVAS_W), dtype=np.float32)
+            for cm in c_try:
+                m_try = np.maximum(m_try, cm)
+            occ_try, _ = measure_title_occlusion(ref_sky, c_try, m_try)
+            if occ_try < best_occ - 0.01:
+                best_occ = occ_try
+                best_y_up = cand_y
+            cand_y -= 0.02
+        if abs(best_y_up - title_y_norm) > 1e-4:
+            title_y_norm = float(np.clip(best_y_up, 0.16, 0.44))
+            char_masks, title_bbox = build_title_glyph_layers(city, title_y_norm, font_style, fonts)
+            merged_title_mask = np.zeros((CANVAS_H, CANVAS_W), dtype=np.float32)
+            for cm in char_masks:
+                merged_title_mask = np.maximum(merged_title_mask, cm)
+
+    subtitle_mask = build_subtitle_and_crosshairs_layer(subtitle, title_bbox, fonts)
+
+    # Readability Guard Step 2: compute guarded per-frame sky masks so >=78-85% of every letter
+    # stays crisp & readable even in dense window-mullion / tall-skyscraper shots
+    raw_occ_ref, _ = measure_title_occlusion(sky_masks[min(20, NUM_FRAMES - 1)], char_masks, merged_title_mask)
+    guarded_sky_masks = [
+        apply_readability_guard(sm, char_masks, merged_title_mask, max_total_occ=0.20, max_char_occ=0.22)
+        for sm in sky_masks
+    ]
+    eff_occ_ref, eff_per_char = measure_title_occlusion(guarded_sky_masks[min(20, NUM_FRAMES - 1)], char_masks, merged_title_mask)
 
     # Subtle soft shadow for the white cursive subtitle & crosshairs so it stays crisp even on bright overcast skies
     sub_shadow_mask = np.clip(
@@ -770,7 +946,7 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     try:
         for f in range(NUM_FRAMES):
             comp = frames_rgb[f].astype(np.float32)
-            sky_a = sky_masks[f]
+            sky_a = guarded_sky_masks[f]
 
             if f >= ENTRY_START:
                 if f < ENTRY_START + len(ENTRY_DISPLACEMENTS):
@@ -859,6 +1035,9 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
             "mask_source": mask_source,
             "sky_coverage_ratio": round(sky_cov, 3),
             "title_y_norm": round(title_y_norm, 3),
+            "raw_occluded_fraction": round(raw_occ_ref, 3),
+            "effective_occluded_fraction": round(eff_occ_ref, 3),
+            "max_letter_occluded_fraction": round(max(eff_per_char) if eff_per_char else 0.0, 3),
         },
         "checks": {
             "input_kind": input_kind,

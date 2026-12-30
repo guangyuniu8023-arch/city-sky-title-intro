@@ -24,7 +24,7 @@
 | `subtitle` | `string` | `"city horizon"` | 上方白色草写副标题（建议 2–4 个英文词或短语，兼容 `text[1]`） |
 | `sky_mask` | `string` | 自动分割 | 可选外部天空遮罩相对路径（白色为天空可见区）；省略时自动启用随包 `assets/sky_seg_model.npz` + 亮天暗景光度色度分离 |
 | `subject_mask` | `string` | 无 | 可选外部前景遮挡物遮罩相对路径（白色为前景，脚本自动取反） |
-| `title_y` | `number` | 自动定位 | 手动指定标题垂直中心归一化坐标（`0.22–0.68`），省略时自动定位在天空与前景天际线交汇带 |
+| `title_y` / `title_y_ratio` | `number` | 自动定位 | 手动锁定标题垂直中心归一化坐标（`0.16–0.68`）；省略时自动扫描 `0.16–0.44` 选择最开阔天空带，并在遮挡率 > 28% 时自动上移并启用逐字可读性保护（确保每字 ≥ 78%–85% 清晰可读） |
 | `title_color` | `string` | `"#5b0709"` | 主标题深红 HEX 颜色 |
 | `active_color` | `string` | `"#fffaf5"` | `f56–75` 逐字点亮暖象牙白 HEX 颜色 |
 | `subtitle_color` | `string` | `"#fffdf9"` | 上方草写副题与十字线 HEX 颜色 |
@@ -56,8 +56,11 @@
   },
   "segmentation": {
     "mask_source": "bundled_sky_seg_model",
-    "sky_coverage_ratio": 0.261,
-    "title_y_norm": 0.36
+    "sky_coverage_ratio": 0.625,
+    "title_y_norm": 0.34,
+    "raw_occluded_fraction": 0.095,
+    "effective_occluded_fraction": 0.095,
+    "max_letter_occluded_fraction": 0.172
   },
   "checks": {
     "input_kind": "video",
