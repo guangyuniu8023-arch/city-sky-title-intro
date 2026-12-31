@@ -5,8 +5,8 @@
 Accepts a travel/city video clip (.mp4/.mov/.mkv/.webm) or still photo (.jpg/.png/.webp).
 Uses explicit sky_mask/subject_mask OR bundled offline sky model (assets/sky_seg_model.npz)
 combined with bright-sky / dark-foreground luminance & chromatic separation so the giant
-deep-crimson serif city title (#5b0709) sits cleanly in the sky BEHIND dark foreground
-trees, window frames, bridges, and buildings.
+deep-crimson heavy sans-serif city title (#5b0709) sits cleanly in the sky BEHIND dark
+foreground trees, window frames, bridges, and buildings.
 
 Exact kinetic timing (V29):
   - Video playback reads at t + 0.08s
@@ -452,46 +452,41 @@ def build_title_glyph_layers(
     font_style: str,
     fonts: dict[str, Path],
 ) -> tuple[list[np.ndarray], tuple[int, int, int, int]]:
-    """Pre-render per-character alpha masks for the giant serif city title.
+    """Pre-render per-character alpha masks for the giant wide heavy sans-serif city title.
 
     Returns (list of HxW float32 masks for each non-space character, overall title bbox).
     """
     raw = city_text.strip() or DEFAULT_CITY
     use_cjk = has_cjk(raw)
     disp = raw if use_cjk else raw.upper()
-    if use_cjk:
-        fpath = fonts["cjk"]
-    elif font_style == "classic":
-        fpath = fonts["cormorant"]
-    else:
-        fpath = fonts["playfair"]
+    fpath = fonts["cjk"] if use_cjk else fonts["archivo"]
 
-    # Auto-size so title spans ~76%-84% of canvas width with commanding V29 serif presence
-    target_w = int(CANVAS_W * 0.80)
-    base_sz = 128 if not use_cjk else 132
+    # Auto-size so title spans ~78%-86% of canvas width with commanding V29 wide blocky sans presence
+    target_w = int(CANVAS_W * 0.82)
+    base_sz = 124 if not use_cjk else 132
     font = ImageFont.truetype(str(fpath), base_sz)
     tmp = Image.new("L", (16, 16), 0)
     td = ImageDraw.Draw(tmp)
-    # Slight bold horizontal stretch (+1.10x) & stroke (+2px) to mirror V29's weighty serif presence
-    stroke_w = 2 if not use_cjk else 1
-    tracking = int(base_sz * (0.04 if not use_cjk else 0.08))
+    # Clean horizontal width expansion (~1.14x) to capture SHENZHEN's wide architectural block silhouette
+    scale_x = 1.0 if use_cjk else (1.04 if font_style == "compact" else 1.14)
+    stroke_w = 1 if use_cjk else 0
+    tracking = int(base_sz * (0.025 if not use_cjk else 0.08))
 
     advs = [td.textlength(ch, font=font) for ch in disp]
     raw_total_w = sum(advs) + tracking * max(0, len(disp) - 1)
     if raw_total_w > 1:
-        scale_sz = min(1.18, max(0.45, target_w / (raw_total_w * 1.08)))
-        font_sz = max(56, int(round(base_sz * scale_sz)))
+        scale_sz = min(1.16, max(0.42, target_w / (raw_total_w * scale_x)))
+        font_sz = max(52, int(round(base_sz * scale_sz)))
     else:
         font_sz = base_sz
     font = ImageFont.truetype(str(fpath), font_sz)
-    tracking = int(font_sz * (0.035 if not use_cjk else 0.08))
+    tracking = int(font_sz * (0.022 if not use_cjk else 0.08))
 
     # Measure stretched layout on temporary horizontal strip
     char_advs = [td.textlength(ch, font=font) for ch in disp]
     strip_w = int(round(sum(char_advs) + tracking * max(0, len(disp) - 1))) + 80
     strip_h = int(round(font_sz * 1.65))
-    scale_x = 1.08 if not use_cjk else 1.0
-    final_w = min(int(CANVAS_W * 0.88), int(round(strip_w * scale_x)))
+    final_w = min(int(CANVAS_W * 0.90), int(round(strip_w * scale_x)))
     final_h = strip_h
 
     # Render full string once to get exact centered baseline & bounding box
@@ -717,8 +712,7 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     raw_bgm = cfg.get("bgm_path") or cfg.get("audio") or cfg.get("bgm")
 
     fonts = {
-        "playfair": FONTS_DIR / "PlayfairDisplay-Black.ttf",
-        "cormorant": FONTS_DIR / "CormorantGaramond-Bold.ttf",
+        "archivo": FONTS_DIR / "ArchivoBlack-Regular.ttf",
         "script": FONTS_DIR / "LaBelleAurore.ttf",
         "cjk": FONTS_DIR / "NotoSansSC-Bold.ttf",
     }
@@ -798,7 +792,7 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
                 t_m = (f - prev_f) / float(max(1, next_f - prev_f))
                 sky_masks.append(key_masks[prev_f] * (1.0 - t_m) + key_masks[next_f] * t_m)
 
-    # Locate optimal open-sky band for the giant serif city title (accepts title_y_ratio or title_y)
+    # Locate optimal open-sky band for the giant heavy sans-serif city title (accepts title_y_ratio or title_y)
     manual_y = cfg.get("title_y_ratio") if cfg.get("title_y_ratio") is not None else cfg.get("title_y")
     title_y_norm = locate_optimal_title_y(sky_masks, manual_y)
     char_masks, title_bbox = build_title_glyph_layers(city, title_y_norm, font_style, fonts)
@@ -1006,7 +1000,7 @@ def run_render(cfg: dict[str, Any], out_dir: Path) -> dict[str, Any]:
         if enc_proc.poll() is None:
             enc_proc.kill()
 
-    build_contact_sheet(qa_frames, qa_path, fonts["playfair"])
+    build_contact_sheet(qa_frames, qa_path, fonts["archivo"])
 
     def _rel(p: Path) -> str:
         try:

@@ -7,7 +7,7 @@
 - **精确动态时序（V29）**：
   - 视频源读取偏置：`t + 0.08s`
   - `f0–7`：纯实景画面开场，建立空间与天空构图
-  - `f8–12`：深红衬线城市大字与上方白色草写副题滑入，逐帧减速位移精确为 `70, 33, 12, 3, 0 px`，位移期间叠加 7 层低透明度残影拖尾
+  - `f8–12`：深红宽体粗黑无衬线城市大字与上方白色草写副题滑入，逐帧减速位移精确为 `70, 33, 12, 3, 0 px`，位移期间叠加 7 层低透明度残影拖尾
   - `f13–55`：大字稳居明亮天空层并被前景树影、桥梁、窗框或建筑自然遮挡，上方居中呈现精致白色草写副题与左右纤细十字准星
   - `f56–75`：城市名逐字母依次提亮为暖象牙白 `#fffaf5`（配微弱衬色光晕保障亮天清晰度）
   - `f76–83`：全字恢复深红 `#5b0709` 干净收尾
@@ -20,7 +20,7 @@
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `source` | `string` | 必填 | 用户城市/旅行视频（`.mp4/.mov/.mkv/.webm`）或照片（`.jpg/.png/.webp`）沙箱相对路径（兼容 `video`/`photo`/`photos[0]`） |
-| `city` | `string` | `"SKYLINE"` | 巨幅深红衬线主标题（默认纯英文地名、街区或地标名，仅用户明确要求时支持中文兜底，兼容 `title` 或 `text[0]`） |
+| `city` | `string` | `"SKYLINE"` | 巨幅深红宽体粗黑无衬线主标题（默认纯英文地名、街区或地标名，仅用户明确要求时支持中文兜底，兼容 `title` 或 `text[0]`） |
 | `subtitle` | `string` | `"city horizon"` | 上方白色草写副标题（默认纯英文 2–4 个短词，仅用户明确要求时支持中文兜底，兼容 `text[1]`） |
 | `sky_mask` | `string` | 自动分割 | 可选外部天空遮罩相对路径（白色为天空可见区）；省略时自动启用随包 `assets/sky_seg_model.npz` + 亮天暗景光度色度分离 |
 | `subject_mask` | `string` | 无 | 可选外部前景遮挡物遮罩相对路径（白色为前景，脚本自动取反） |
@@ -28,7 +28,7 @@
 | `title_color` | `string` | `"#5b0709"` | 主标题深红 HEX 颜色 |
 | `active_color` | `string` | `"#fffaf5"` | `f56–75` 逐字点亮暖象牙白 HEX 颜色 |
 | `subtitle_color` | `string` | `"#fffdf9"` | 上方草写副题与十字线 HEX 颜色 |
-| `font_style` | `string` | `"bold"` | `"bold"`（`PlayfairDisplay-Black.ttf` 粗厚衬线）或 `"classic"`（`CormorantGaramond-Bold.ttf` 典雅衬线） |
+| `font_style` | `string` | `"bold"` | 均基于 `ArchivoBlack-Regular.ttf`：`"bold"`（默认 1.14× 宽体粗黑无衬线，还原原片建筑块状大字）或 `"compact"`（1.04× 略紧凑宽比） |
 | `occlusion_strength` | `number` | `1.0` | 前景遮挡削减强度（`0.0–1.0`，`1.0` 为完全躲在前景之后） |
 | `focus` | `[number, number]` | `[0.50, 0.45]` | 4:3 满幅裁切归一化焦点 `[fx, fy]` |
 | `audio_mode` | `string` | `"reference"` | `"reference"` / `"original"`（保留视频原声）/ `"mute"`（静音） |
